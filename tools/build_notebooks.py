@@ -2116,11 +2116,18 @@ print(f"Dense sẵn sàng ({time.time() - t0:.1f}s): {DENSE_META['model']}, max_
 '''),
         md('''
         ## 4. Cross-Encoder — giống notebook 04
-        Cùng model, `max_length`, `batch_size`, fp16 như `run_meta.json` của NB04; model lấy từ cache `artifacts/reranker/`.
+        Cùng model, `max_length`, `batch_size`, fp16 như `run_meta.json` của NB04; model lưu dạng file thật (không symlink) trong `artifacts/reranker/cross-encoder--ms-marco-MiniLM-L-6-v2/`, tự tải lại nếu file trọng số hỏng.
         '''),
         code(r'''
 t0 = time.time()
-ce_path = snapshot_download(CE_CFG["model"], cache_dir=str(RERANKER_DIR),
+# local_dir: ghi file thật. Cache kiểu HF (cache_dir) dùng symlink snapshots → blobs, mà Google Drive
+# không lưu được symlink (file chỉ còn ~76 byte → "SafetensorError: header too large").
+ce_dir = RERANKER_DIR / CE_CFG["model"].replace("/", "--")
+ce_weights = ce_dir / "model.safetensors"
+ce_broken = ce_weights.exists() and ce_weights.stat().st_size < 1_000_000
+if ce_broken:
+    print(f"⚠️ {ce_weights} chỉ có {ce_weights.stat().st_size} byte (hỏng/symlink) → tải lại.")
+ce_path = snapshot_download(CE_CFG["model"], local_dir=str(ce_dir), force_download=ce_broken,
                             allow_patterns=["*.json", "*.txt", "model.safetensors"])
 ce = CrossEncoder(ce_path, max_length=CE_CFG["max_length"], device=DEVICE)
 if DEVICE == "cuda" and CE_CFG["fp16"]:
