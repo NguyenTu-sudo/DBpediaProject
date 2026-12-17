@@ -12,6 +12,7 @@ Năm notebook chạy trên Google Colab. Mọi dữ liệu và kết quả nằm
 | 3 | `03_dense_retrieval.ipynb` | Huy | **GPU T4** | 1–2 giờ encode (in ETA thực tế, chạy tiếp được nếu bị ngắt) | 01 |
 | 4 | `04_hybrid_reranking.ipynb` | Tú | **GPU T4** | 5–15 phút | 02, 03 |
 | 5 | `05_evaluation_analysis.ipynb` | Cả nhóm | CPU | vài phút | 04 |
+| 6 | `06_demo.ipynb` (demo, không bắt buộc) | ai cần trình diễn | **GPU T4** | khởi động 5–15 phút | 01–04 |
 
 Notebook 02 và 03 chỉ cần output của 01 và độc lập với nhau, nên chạy song song được (hai người, hai phiên Colab).
 Notebook 04 chỉ đọc file đã lưu, không cần biến trong bộ nhớ của notebook khác.
@@ -90,11 +91,11 @@ Khi không chạy trên Colab, notebook bỏ qua bước mount Drive và dùng `
 
 ```bash
 uv venv --python 3.12 .venv
-uv pip install --python .venv nbformat nbconvert ipykernel pandas pyarrow huggingface_hub \
+uv pip install --python .venv nbformat nbconvert ipykernel pandas pyarrow huggingface_hub gradio==6.33.1 \
     bm25s==0.3.17 PyStemmer==3.2.1 sentence-transformers faiss-cpu==1.16.1 ranx==0.3.21 matplotlib psutil tqdm \
     torch --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
 # chạy thử toàn bộ, output ghi ra thư mục tạm, không ghi đè notebook gốc
-for n in 01_data_preparation 02_bm25_baseline 03_dense_retrieval 04_hybrid_reranking 05_evaluation_analysis; do
+for n in 01_data_preparation 02_bm25_baseline 03_dense_retrieval 04_hybrid_reranking 05_evaluation_analysis 06_demo; do
   .venv/Scripts/python -m jupyter nbconvert --to notebook --execute notebooks/$n.ipynb --output-dir /tmp/nb_out --ExecutePreprocessor.timeout=-1
 done
 ```
@@ -123,7 +124,16 @@ done
 | 05 dừng lâu ở ô import `ranx` lần đầu | `ranx` biên dịch numba (1–2 phút). Đây là bình thường |
 | File copy từ Drive người khác "không thấy" | Chờ Drive đồng bộ xong, rồi *Runtime → Restart session* để Colab đọc lại thư mục |
 
-## 8. Kết quả để viết báo cáo
+## 8. Demo Gradio (`06_demo.ipynb`)
+
+- Chạy sau khi đã có output của 01–04 (cùng `RUN_MODE`). Nên chọn **GPU T4**, cùng loại thiết bị với lúc chạy 03/04.
+- Notebook nạp chỉ mục BM25, chỉ mục FAISS (copy sang `/content/` trước khi nạp), model dense và Cross-Encoder **một lần**, dùng đúng tham số đã lưu trong `bm25_meta.json`, `index_meta.json`, `run_meta.json`.
+- `get_docs` đọc đúng các dòng cần: lần đầu notebook chép `corpus.parquet` thành file Arrow không nén trong `/content/demo_cache/` (full: vài GB trên ổ local của Colab, không tốn Drive), sau đó lấy dòng theo vị trí qua memory map.
+- Trước khi mở giao diện, notebook so sánh top 10 của demo với `run.tsv`, `rrf_run.tsv`, `ce_run.tsv` trên vài truy vấn benchmark. Nếu khác, notebook dừng lại. Nguyên nhân thường gặp: thiết bị hoặc fp16 khác lúc chạy 03/04 (xem cảnh báo ở mục 3 của notebook), hoặc artifact đã bị tạo lại sau khi chạy 04.
+- Ô cuối mở link `*.gradio.live` và chạy liên tục cho tới khi bấm Stop. Latency hiển thị trên giao diện chỉ để tham khảo; số liệu chính thức lấy từ notebook 05.
+- Biến có thể sửa: `RERANK_TOP_N_OVERRIDE` (ví dụ 30 để chạy nhanh trên CPU; khi đó bước kiểm tra Cross-Encoder được bỏ qua), `VERIFY_N_QUERIES`, `LAUNCH_SHARE`.
+
+## 9. Kết quả để viết báo cáo
 
 Mọi con số cho báo cáo lấy từ `DBpediaProject/results/evaluation/` của lần chạy **full**, không lấy từ `_smoke/`:
 - `metrics_test.csv` (bảng chính), `metrics_validation.csv`, `metrics_all.csv`

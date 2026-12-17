@@ -18,12 +18,14 @@ notebooks/
   03_dense_retrieval.ipynb      embedding + FAISS → results/dense/        [Huy]  GPU
   04_hybrid_reranking.ipynb     RRF + Cross-Encoder → results/hybrid/     [Tú]   GPU
   05_evaluation_analysis.ipynb  metric, biểu đồ, phân tích → results/evaluation/
+  06_demo.ipynb                 demo Gradio, chỉ đọc artifact 01–04, không ghi gì   GPU
   README_RUN.md                 hướng dẫn chạy cho cả nhóm
 tools/
-  build_notebooks.py            script nbformat sinh 5 notebook (sửa ở đây rồi chạy lại, không sửa .ipynb trực tiếp)
+  build_notebooks.py            script nbformat sinh các notebook (sửa ở đây rồi chạy lại, không sửa .ipynb trực tiếp;
+                                `python tools/build_notebooks.py 06_demo.ipynb` để chỉ sinh một notebook)
 CLAUDE.md
 ```
-Không tạo notebook thứ 6, không tách thành package `src/`. Mỗi notebook phải chạy độc lập, chỉ đọc artifact từ ổ đĩa.
+Ngoài 06_demo (demo, không tham gia đánh giá), không tạo thêm notebook; không tách thành package `src/`. Mỗi notebook phải chạy độc lập, chỉ đọc artifact từ ổ đĩa.
 
 ## Thư mục runtime trên Drive (`PROJECT_DIR`, mặc định `/content/drive/MyDrive/DBpediaProject`)
 ```
@@ -45,7 +47,7 @@ Khi chạy local (không phải Colab) dùng `./DBpediaProject_local` và bỏ q
 ## Quy tắc khi làm việc
 - Trả lời bằng **tiếng Việt**; code và tên biến tiếng Anh; markdown trong notebook tiếng Việt.
 - Viết notebook bằng một script Python dùng `nbformat` (không sửa JSON bằng tay), validate bằng `nbformat.validate`, lưu notebook **không có output**.
-- Sau khi sửa notebook: chạy lại toàn bộ 01→05 ở `RUN_MODE="smoke"` bằng `jupyter nbconvert --to notebook --execute` (output ghi ra thư mục tạm, không ghi đè notebook gốc).
+- Sau khi sửa notebook: chạy lại toàn bộ 01→06 ở `RUN_MODE="smoke"` bằng `jupyter nbconvert --to notebook --execute` (output ghi ra thư mục tạm, không ghi đè notebook gốc).
 - Không bao giờ chạy chế độ `full` trên máy local (4,6M tài liệu) trừ khi được yêu cầu.
 - Không bịa số liệu; mọi con số cho báo cáo lấy từ `results/evaluation/`.
 - Không tune tham số trên split `test`. Nếu tune (RRF_K, RERANK_TOP_N) thì dùng `validation`.

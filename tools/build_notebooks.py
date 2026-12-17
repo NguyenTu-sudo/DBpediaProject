@@ -1,6 +1,7 @@
-"""Sinh 5 notebook của project bằng nbformat (không sửa .ipynb bằng tay).
+"""Sinh các notebook của project bằng nbformat (không sửa .ipynb bằng tay).
 
-Chạy:  python tools/build_notebooks.py
+Chạy:  python tools/build_notebooks.py               # sinh tất cả
+       python tools/build_notebooks.py 06_demo.ipynb # chỉ sinh notebook được nêu
 Kết quả: notebooks/0*.ipynb (không có output, đã nbformat.validate).
 """
 from pathlib import Path
@@ -1932,18 +1933,479 @@ print(sorted(p.name for p in EVAL_DIR.iterdir()))
     return nb(cells)
 
 
+# ---------------------------------------------------------------------------
+# 06 — Demo Gradio (không tham gia đánh giá)
+# ---------------------------------------------------------------------------
+
+def build_06():
+    cells = [
+        md('''
+        # 06 · Demo tìm kiếm thực thể DBpedia (Gradio)
+
+        **Mục tiêu:** giao diện web nhập truy vấn tiếng Anh, so sánh kết quả của 4 cấu hình (BM25, Dense, Hybrid RRF, RRF + Cross-Encoder) và latency từng bước.
+        Notebook này **không tham gia đánh giá**; số liệu cho báo cáo vẫn lấy từ `results/evaluation/` (notebook 05).
+
+        | | |
+        |---|---|
+        | **Đầu vào** | `artifacts/bm25_index/`, `artifacts/dense_index/`, `artifacts/reranker/`, `data/processed/{corpus.parquet, queries.tsv, manifest.json}`, `results/{bm25,dense,hybrid}/run_meta.json` + các run (để kiểm tra) |
+        | **Đầu ra** | không ghi gì vào Drive; cache trên ổ local `/content/` (index FAISS, corpus dạng Arrow) |
+        | **Chạy trước** | `01` → `04` (cùng `RUN_MODE`) |
+        | **Runtime Colab** | **GPU (T4)** — cùng loại thiết bị với lúc chạy 03/04 để kết quả khớp |
+        | **Thời gian khởi động** | smoke: ~1 phút · full: ~5–15 phút (copy index ~3,6 GB, tạo cache corpus) |
+
+        Dùng **đúng** chỉ mục, tokenizer, model và tham số đã lưu bởi notebook 02/03/04 (đọc từ `bm25_meta.json`, `index_meta.json`, `run_meta.json`),
+        nạp **một lần** khi khởi động. Trước khi mở giao diện, notebook kiểm tra: với vài truy vấn benchmark, top 10 của demo phải trùng
+        `run.tsv`, `rrf_run.tsv`, `ce_run.tsv` đã lưu. Thư viện giao diện: [Gradio](https://www.gradio.app).
+        '''),
+        md('## Cấu hình'),
+        code(CONFIG_HEAD.replace("# True = tạo lại artifact dù đã tồn tại và hợp lệ",
+                                 "# True = tạo lại cache corpus trên ổ local") + '''
+DESC_CHARS = 200              # cắt ngắn abstract khi hiển thị
+RERANK_TOP_N_OVERRIDE = None  # None = dùng đúng giá trị của NB04; vd 30 để chạy CPU nhanh hơn (khi đó bỏ qua kiểm tra CE)
+VERIFY_N_QUERIES = 5          # số truy vấn benchmark dùng để kiểm tra demo khớp run đã lưu
+VERIFY_TOP = 10               # so sánh top bao nhiêu kết quả
+LOCAL_CACHE_DIR = "/content/dense_cache"  # Colab: nơi copy index.faiss (giống NB03)
+DEMO_CACHE_DIR = "/content/demo_cache"    # Colab: cache corpus dạng Arrow để get_docs đọc đúng các dòng cần
+LAUNCH_SHARE = True           # Colab: tạo link công khai *.gradio.live (hết hạn sau ~72 giờ)
+'''),
+        ENV_MD, ENV_CODE,
+        INSTALL_MD, install_code(["gradio==6.33.1", "bm25s==0.3.17", "PyStemmer==3.2.1", "faiss-cpu==1.16.1"]),
+        md('## Thư viện và hàm tiện ích'),
+        code(HELPERS_CODE + r'''
+
+import tempfile
+import torch
+import faiss
+import bm25s
+import Stemmer
+import gradio as gr
+from huggingface_hub import snapshot_download
+from sentence_transformers import SentenceTransformer, CrossEncoder
+
+print(lib_versions(["gradio", "bm25s", "PyStemmer", "faiss-cpu", "sentence-transformers", "torch", "pyarrow"]))
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+print("Thiết bị:", DEVICE, torch.cuda.get_device_name(0) if DEVICE == "cuda" else "")
+LOCAL_CACHE_ROOT = Path(tempfile.gettempdir()) / "dbpedia_demo_cache" / RUN_MODE  # chỉ dùng khi chạy local
+'''),
+        md('''
+        ## 1. Đọc tham số đã lưu và kiểm tra tính nhất quán
+        Mọi artifact phải cùng `RUN_MODE` và cùng `corpus_fingerprint` / `query_fingerprint` với `manifest.json`.
+        Tham số (`TOP_K`, `RRF_K`, Cross-Encoder, model dense…) lấy từ file meta, không gõ lại bằng tay.
+        '''),
+        code(r'''
+META_FILES = {
+    "manifest": MANIFEST_PATH,
+    "bm25_index": BM25_INDEX_DIR / "bm25_meta.json",
+    "dense_index": DENSE_INDEX_DIR / "index_meta.json",
+    "bm25": BM25_RESULTS_DIR / "run_meta.json",
+    "dense": DENSE_RESULTS_DIR / "run_meta.json",
+    "hybrid": HYBRID_RESULTS_DIR / "run_meta.json",
+}
+require_files(list(META_FILES.values()) + [CORPUS_PATH, QUERIES_PATH, DENSE_INDEX_DIR / "index.faiss",
+              DENSE_INDEX_DIR / "entity_ids.npy", BM25_INDEX_DIR / "entity_ids.npy"],
+              f"Chạy đủ notebook 01 → 04 với RUN_MODE='{RUN_MODE}' trước khi mở demo.")
+metas = {name: read_json(p) for name, p in META_FILES.items()}
+manifest = metas["manifest"]
+corpus_fp = manifest["fingerprints"]["corpus_fingerprint"]
+query_fp = manifest["fingerprints"]["query_fingerprint"]
+N_DOCS = manifest["counts"]["corpus_docs"]
+
+problems = []
+for name in ["manifest", "bm25", "dense", "hybrid"]:
+    if metas[name].get("run_mode") != RUN_MODE:
+        problems.append(f"{name}: run_mode = {metas[name].get('run_mode')} ≠ {RUN_MODE}")
+for name in ["bm25_index", "dense_index", "bm25", "dense", "hybrid"]:
+    if metas[name].get("corpus_fingerprint") != corpus_fp:
+        problems.append(f"{name}: corpus_fingerprint khác manifest")
+for name in ["bm25", "dense", "hybrid"]:
+    if metas[name].get("query_fingerprint") != query_fp:
+        problems.append(f"{name}: query_fingerprint khác manifest")
+top_ks = {name: metas[name].get("top_k") for name in ["bm25", "dense", "hybrid"]}
+if len(set(top_ks.values())) != 1:
+    problems.append(f"top_k khác nhau giữa các notebook: {top_ks}")
+if problems:
+    raise RuntimeError("Artifact chưa nhất quán:\n  - " + "\n  - ".join(problems))
+
+TOP_K = top_ks["bm25"]
+CANDIDATES = TOP_K                       # số ứng viên lấy từ mỗi nguồn BM25 / Dense (giống NB02/03)
+RRF_K = metas["hybrid"]["rrf"]["rrf_k"]  # giống NB04
+CE_CFG = metas["hybrid"]["cross_encoder"]
+RERANK_TOP_N = RERANK_TOP_N_OVERRIDE or CE_CFG["rerank_top_n"]
+print(f"N_DOCS={N_DOCS:,} | CANDIDATES={CANDIDATES} | RRF_K={RRF_K} | RERANK_TOP_N={RERANK_TOP_N} "
+      f"(NB04: {CE_CFG['rerank_top_n']})")
+'''),
+        md('''
+        ## 2. BM25 — giống notebook 02
+        Nạp chỉ mục bm25s bằng mmap, tokenizer với cùng stopwords/stemmer và vocab đã lưu. Chỉ giữ tài liệu có điểm > 0, hòa điểm xếp theo `entity_id`;
+        truy vấn không còn token nào cho kết quả rỗng.
+        '''),
+        code(r'''
+t0 = time.time()
+BM25_PARAMS = metas["bm25_index"]["params"]
+stemmer = Stemmer.Stemmer(BM25_PARAMS["stemmer"].split(":", 1)[1])
+retriever = bm25s.BM25.load(str(BM25_INDEX_DIR), mmap=True)
+tokenizer = bm25s.tokenization.Tokenizer(stopwords=BM25_PARAMS["stopwords"], stemmer=stemmer)
+tokenizer.load_vocab(str(BM25_INDEX_DIR))
+tokenizer.load_stopwords(str(BM25_INDEX_DIR))
+EMPTY_TOKEN_ID = tokenizer.get_vocab_dict().get("")
+ENTITY_IDS = np.load(BM25_INDEX_DIR / "entity_ids.npy", allow_pickle=True)  # vị trí → entity_id (thứ tự corpus.parquet)
+if len(ENTITY_IDS) != N_DOCS:
+    raise RuntimeError("Số tài liệu trong chỉ mục BM25 khác manifest.")
+
+
+def bm25_retrieve(query, k):
+    """-> list[(entity_id, score)], giống bm25_search của NB02."""
+    k = min(k, N_DOCS)
+    q_ids = tokenizer.tokenize([query], update_vocab=False, return_as="ids", show_progress=False)[0]
+    q_ids = [i for i in q_ids if i != EMPTY_TOKEN_ID]
+    if not q_ids:
+        return []
+    docs, scores = retriever.retrieve([q_ids], k=k, show_progress=False)
+    hits = [(ENTITY_IDS[d], float(s)) for d, s in zip(docs[0], scores[0]) if s > 0]
+    return sorted(hits, key=lambda h: (-h[1], h[0]))
+
+
+print(f"BM25 sẵn sàng ({time.time() - t0:.1f}s): k1={BM25_PARAMS['k1']}, b={BM25_PARAMS['b']}, "
+      f"stopwords={BM25_PARAMS['stopwords']}, stemmer={BM25_PARAMS['stemmer']}")
+'''),
+        md('''
+        ## 3. Dense — giống notebook 03
+        Copy `index.faiss` từ Drive sang ổ local rồi mới nạp. Cùng model, `max_seq_length`, chuẩn hóa embedding, inner product;
+        fp16 khi có GPU **và** NB03 đã encode bằng fp16. Nếu thiết bị/độ chính xác khác lúc chạy NB03, điểm có thể lệch rất nhỏ (cảnh báo bên dưới).
+        '''),
+        code(r'''
+t0 = time.time()
+DENSE_META = metas["dense_index"]
+DENSE_PARAMS = metas["dense"]["params"]
+INDEX_PATH = DENSE_INDEX_DIR / "index.faiss"
+cache_dir = Path(LOCAL_CACHE_DIR) if IN_COLAB else LOCAL_CACHE_ROOT / "dense"
+cache_dir.mkdir(parents=True, exist_ok=True)
+local_index = cache_dir / "index.faiss"
+if not local_index.exists() or local_index.stat().st_size != INDEX_PATH.stat().st_size:
+    t_copy = time.time()
+    shutil.copy(INDEX_PATH, local_index)
+    print(f"Copy index.faiss → {local_index} ({INDEX_PATH.stat().st_size / 1e9:.2f} GB, {time.time() - t_copy:.0f}s)")
+index = faiss.read_index(str(local_index))
+dense_ids = np.load(DENSE_INDEX_DIR / "entity_ids.npy", allow_pickle=True)
+if index.ntotal != N_DOCS or len(dense_ids) != N_DOCS or not (dense_ids == ENTITY_IDS).all():
+    raise RuntimeError("Chỉ mục FAISS / entity_ids.npy không khớp chỉ mục BM25 hoặc manifest.")
+del dense_ids  # hai mảng giống nhau → dùng chung ENTITY_IDS
+
+USE_FP16 = DEVICE == "cuda" and DENSE_PARAMS["fp16_encode"]
+model = SentenceTransformer(DENSE_META["model"], device=DEVICE)
+model.max_seq_length = DENSE_META["max_seq_length"]
+if USE_FP16:
+    model.half()
+eval_device = metas["dense"]["device"]
+if f"encode={DEVICE}" not in eval_device or USE_FP16 != DENSE_PARAMS["fp16_encode"]:
+    print(f"⚠️ NB03 encode truy vấn trên '{eval_device}' (fp16={DENSE_PARAMS['fp16_encode']}), demo dùng {DEVICE} (fp16={USE_FP16}) "
+          "→ điểm dense có thể lệch rất nhỏ, kiểm tra ở mục 6 có thể báo khác ở các vị trí gần hòa điểm.")
+
+
+def dense_retrieve(query, k):
+    """-> list[(entity_id, score)], giống dense_search của NB03."""
+    k = min(k, index.ntotal)
+    q = model.encode([query], batch_size=1, normalize_embeddings=True, convert_to_numpy=True, show_progress_bar=False)
+    scores, idx = index.search(q.astype(np.float32), k)
+    hits = [(ENTITY_IDS[j], float(s)) for j, s in zip(idx[0], scores[0]) if j >= 0]
+    return sorted(hits, key=lambda h: (-h[1], h[0]))
+
+
+print(f"Dense sẵn sàng ({time.time() - t0:.1f}s): {DENSE_META['model']}, max_seq_length={model.max_seq_length}, "
+      f"{DENSE_META['index_type']} ({index.ntotal:,} vector), fp16={USE_FP16}")
+'''),
+        md('''
+        ## 4. Cross-Encoder — giống notebook 04
+        Cùng model, `max_length`, `batch_size`, fp16 như `run_meta.json` của NB04; model lấy từ cache `artifacts/reranker/`.
+        '''),
+        code(r'''
+t0 = time.time()
+ce_path = snapshot_download(CE_CFG["model"], cache_dir=str(RERANKER_DIR),
+                            allow_patterns=["*.json", "*.txt", "model.safetensors"])
+ce = CrossEncoder(ce_path, max_length=CE_CFG["max_length"], device=DEVICE)
+if DEVICE == "cuda" and CE_CFG["fp16"]:
+    (ce if isinstance(ce, torch.nn.Module) else ce.model).half()
+
+
+def ce_scores(query, texts):
+    """-> list[float], giống ce_score của NB04 (cặp (query, search_text), cùng batch_size)."""
+    if not texts:
+        return []
+    pairs = [(query, t) for t in texts]
+    s = np.asarray(ce.predict(pairs, batch_size=CE_CFG["batch_size"], show_progress_bar=False), dtype=np.float32)
+    if DEVICE == "cuda":
+        torch.cuda.synchronize()
+    return s.tolist()
+
+
+print(f"Cross-Encoder sẵn sàng ({time.time() - t0:.1f}s): {CE_CFG['model']}, max_length={CE_CFG['max_length']}, "
+      f"batch_size={CE_CFG['batch_size']}, fp16={DEVICE == 'cuda' and CE_CFG['fp16']} (NB04 chạy trên {CE_CFG['device']})")
+'''),
+        md('''
+        ## 5. `get_docs` — chỉ đọc các dòng cần của corpus
+        `corpus.parquet` nén theo row group 100.000 dòng nên không đọc ngẫu nhiên từng dòng được. Khi khởi động, notebook chép
+        `corpus.parquet` (một lần, theo batch, ít RAM) thành file Arrow không nén trên ổ local, rồi `memory_map` file đó;
+        `get_docs` lấy đúng các dòng cần theo vị trí (`take`), không nạp cả corpus vào RAM. Cache được dùng lại nếu fingerprint khớp.
+        '''),
+        code(r'''
+t0 = time.time()
+corpus_cache_dir = Path(DEMO_CACHE_DIR) / RUN_MODE if IN_COLAB else LOCAL_CACHE_ROOT / "corpus"
+corpus_cache_dir.mkdir(parents=True, exist_ok=True)
+CORPUS_CACHE = corpus_cache_dir / "corpus.arrow"
+CORPUS_CACHE_META = corpus_cache_dir / "corpus_cache_meta.json"
+DOC_COLUMNS = ["entity_id", "title", "text", "search_text"]
+
+cache_ok = (CORPUS_CACHE.exists() and CORPUS_CACHE_META.exists()
+            and read_json(CORPUS_CACHE_META).get("corpus_fingerprint") == corpus_fp
+            and read_json(CORPUS_CACHE_META).get("n_rows") == N_DOCS)
+if FORCE_REBUILD or not cache_ok:
+    pf = pq.ParquetFile(CORPUS_PATH)
+    tmp = CORPUS_CACHE.with_suffix(".tmp")
+    offset = 0
+    with pa.OSFile(str(tmp), "wb") as sink, pa.ipc.new_file(sink, pf.schema_arrow.empty_table().select(DOC_COLUMNS).schema) as writer:
+        for batch in tqdm(pf.iter_batches(batch_size=100_000, columns=DOC_COLUMNS), total=pf.metadata.num_row_groups,
+                          desc="corpus → Arrow"):
+            ids = batch.column("entity_id").to_pylist()
+            if ids != ENTITY_IDS[offset:offset + len(ids)].tolist():
+                raise RuntimeError("Thứ tự corpus.parquet khác entity_ids.npy của chỉ mục.")
+            writer.write_batch(batch)
+            offset += len(ids)
+    os.replace(tmp, CORPUS_CACHE)
+    write_json({"corpus_fingerprint": corpus_fp, "n_rows": offset, "created_at": now_iso()}, CORPUS_CACHE_META)
+    print(f"Tạo cache corpus {CORPUS_CACHE} ({CORPUS_CACHE.stat().st_size / 1e9:.2f} GB)")
+corpus_mm = pa.ipc.open_file(pa.memory_map(str(CORPUS_CACHE), "r")).read_all()  # zero-copy, không nạp vào RAM
+if corpus_mm.num_rows != N_DOCS:
+    raise RuntimeError("Cache corpus sai số dòng; đặt FORCE_REBUILD=True.")
+POS = {eid: i for i, eid in enumerate(ENTITY_IDS)}
+
+
+def get_docs(entity_ids):
+    """-> dict[entity_id, {"title", "text", "search_text"}], chỉ đọc các dòng cần."""
+    ids = [e for e in dict.fromkeys(entity_ids) if e in POS]
+    if not ids:
+        return {}
+    rows = corpus_mm.take(pa.array([POS[e] for e in ids], type=pa.int64())).to_pylist()
+    out = {}
+    for eid, r in zip(ids, rows):
+        if r["entity_id"] != eid:
+            raise RuntimeError(f"Cache corpus lệch vị trí tại {eid}; đặt FORCE_REBUILD=True.")
+        out[eid] = {"title": r["title"], "text": r["text"], "search_text": r["search_text"]}
+    return out
+
+
+_probe = get_docs([ENTITY_IDS[0], ENTITY_IDS[-1]])
+print(f"get_docs sẵn sàng ({time.time() - t0:.1f}s). Ví dụ: {ENTITY_IDS[0]} → {_probe[ENTITY_IDS[0]]['title']!r}")
+'''),
+        md('''
+        ## 6. Pipeline (theo `demo_gradio.py`)
+        `rrf_fuse` giống NB04: `1/(RRF_K + rank)` trên hai nguồn, hòa điểm theo `entity_id`, giữ top `CANDIDATES`.
+        Cross-Encoder chấm lại top `RERANK_TOP_N`, phần sau giữ thứ tự RRF. Latency đo bằng `time.perf_counter()` cho từng bước
+        (một lần chạy, không warm-up, nên chỉ để tham khảo; số liệu chính thức ở notebook 05).
+        '''),
+        code(r'''
+def rrf_fuse(ranked_lists, k=RRF_K, top_k=CANDIDATES):
+    scores = {}
+    for ranked in ranked_lists:
+        for rank, (eid, _) in enumerate(ranked, start=1):
+            scores[eid] = scores.get(eid, 0.0) + 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda x: (-x[1], x[0]))[:top_k]
+
+
+def run_pipeline(query):
+    """Chạy cả pipeline một lần, trả về kết quả 4 cấu hình + thời gian từng bước (ms)."""
+    t = {}
+
+    s = time.perf_counter()
+    bm25 = bm25_retrieve(query, CANDIDATES)
+    t["BM25"] = (time.perf_counter() - s) * 1000
+
+    s = time.perf_counter()
+    dense = dense_retrieve(query, CANDIDATES)
+    t["Dense"] = (time.perf_counter() - s) * 1000
+
+    s = time.perf_counter()
+    rrf = rrf_fuse([bm25, dense])
+    t["RRF"] = (time.perf_counter() - s) * 1000
+
+    head, tail = rrf[:RERANK_TOP_N], rrf[RERANK_TOP_N:]
+    docs = get_docs([eid for eid, _ in head])
+    s = time.perf_counter()
+    scores = ce_scores(query, [docs[eid]["search_text"] for eid, _ in head])
+    t["Cross-Encoder"] = (time.perf_counter() - s) * 1000
+    reranked = sorted(zip([eid for eid, _ in head], scores), key=lambda x: (-x[1], x[0]))
+    ce_ranked = reranked + tail  # phần sau top N giữ thứ tự RRF, giống NB04
+
+    results = {
+        "BM25": bm25,
+        "Dense": dense,
+        "Hybrid RRF": rrf,
+        "Hybrid + Cross-Encoder": ce_ranked,
+    }
+    return results, t
+
+
+def to_table(ranked, top_k, docs):
+    rows = []
+    for i, (eid, score) in enumerate(ranked[:top_k], start=1):
+        d = docs.get(eid, {})
+        text = d.get("text", "")
+        rows.append({
+            "Rank": i,
+            "Title": d.get("title", ""),
+            "Description": text[:DESC_CHARS] + ("…" if len(text) > DESC_CHARS else ""),
+            "Score": round(float(score), 4),
+            "Entity ID": eid,
+        })
+    return pd.DataFrame(rows, columns=["Rank", "Title", "Description", "Score", "Entity ID"])
+
+
+METHODS = ["BM25", "Dense", "Hybrid RRF", "Hybrid + Cross-Encoder"]
+
+
+def search(query, top_k):
+    empty = pd.DataFrame(columns=["Rank", "Title", "Description", "Score", "Entity ID"])
+    query = (query or "").strip()
+    if not query:
+        return ("Nhập truy vấn tiếng Anh.", pd.DataFrame(), *[empty] * 4)
+    try:
+        top_k = int(top_k)
+        results, t = run_pipeline(query)
+        need = {eid for m in METHODS for eid, _ in results[m][:top_k]}
+        docs = get_docs(list(need))
+
+        compare = pd.DataFrame({
+            m: [docs.get(eid, {}).get("title", eid) for eid, _ in results[m][:top_k]]
+               + [""] * (top_k - len(results[m][:top_k]))
+            for m in METHODS
+        })
+        compare.index = range(1, top_k + 1)
+
+        latency = (
+            f"**Latency (ms):** BM25 {t['BM25']:.1f} · Dense {t['Dense']:.1f} · "
+            f"RRF {t['RRF']:.2f} · Cross-Encoder {t['Cross-Encoder']:.1f}  \n"
+            f"Cộng dồn: RRF = {t['BM25'] + t['Dense'] + t['RRF']:.1f} · "
+            f"RRF + CE = {sum(t.values()):.1f}"
+        )
+        return (latency, compare.reset_index(names="Rank"),
+                *[to_table(results[m], top_k, docs) for m in METHODS])
+    except Exception as e:  # hiện lỗi trên giao diện thay vì treo
+        return (f"⚠️ Lỗi: {type(e).__name__}: {e}", pd.DataFrame(), *[empty] * 4)
+'''),
+        md('''
+        ## 7. Kiểm tra: demo khớp run đã lưu
+        Với `VERIFY_N_QUERIES` truy vấn benchmark (chọn cố định, chia theo split), so sánh top `VERIFY_TOP` entity của demo với
+        `results/bm25/run.tsv`, `results/dense/run.tsv`, `results/hybrid/rrf_run.tsv`, `results/hybrid/ce_run.tsv`.
+        Nếu khác, notebook dừng và in chỗ khác để không mở một demo không khớp với số liệu đánh giá.
+        '''),
+        code(r'''
+SAVED_RUNS = {"BM25": BM25_RESULTS_DIR / "run.tsv", "Dense": DENSE_RESULTS_DIR / "run.tsv",
+              "Hybrid RRF": HYBRID_RESULTS_DIR / "rrf_run.tsv", "Hybrid + Cross-Encoder": HYBRID_RESULTS_DIR / "ce_run.tsv"}
+saved_top = {}
+for m, path in SAVED_RUNS.items():
+    df = read_tsv(path)
+    df = df.assign(rank=df["rank"].astype(int)).sort_values(["query_id", "rank"])
+    saved_top[m] = {qid: g["entity_id"].tolist()[:VERIFY_TOP] for qid, g in df.groupby("query_id", sort=False)}
+
+queries = read_tsv(QUERIES_PATH)
+rng = np.random.default_rng(0)
+verify_qids = []
+for i, (split, g) in enumerate(queries.groupby("split")):
+    n_take = VERIFY_N_QUERIES // queries["split"].nunique() + (1 if i < VERIFY_N_QUERIES % queries["split"].nunique() else 0)
+    verify_qids += rng.choice(sorted(g["query_id"]), size=min(n_take, len(g)), replace=False).tolist()
+qtext = dict(zip(queries["query_id"], queries["query_text"]))
+
+rows, mismatches = [], []
+for qid in verify_qids:
+    results, t = run_pipeline(qtext[qid])
+    row = {"query_id": qid, "query": qtext[qid]}
+    for m in METHODS:
+        if m == "Hybrid + Cross-Encoder" and RERANK_TOP_N != CE_CFG["rerank_top_n"]:
+            row[m] = "bỏ qua (RERANK_TOP_N khác NB04)"
+            continue
+        demo_top = [eid for eid, _ in results[m][:VERIFY_TOP]]
+        same = demo_top == saved_top[m].get(qid, [])
+        row[m] = "khớp" if same else "KHÁC"
+        if not same:
+            mismatches.append((qid, m, demo_top, saved_top[m].get(qid, [])))
+    row["latency_ms"] = round(sum(t.values()), 1)
+    rows.append(row)
+verify_df = pd.DataFrame(rows)
+display(verify_df)
+if mismatches:
+    for qid, m, demo_top, saved in mismatches:
+        print(f"\n{qid} · {m}\n  demo : {demo_top}\n  saved: {saved}")
+    raise AssertionError(f"{len(mismatches)} trường hợp top {VERIFY_TOP} của demo khác run đã lưu. Kiểm tra RUN_MODE, "
+                         "thiết bị/fp16 so với lúc chạy NB03/NB04 (cảnh báo ở mục 3), hoặc artifact đã bị tạo lại sau khi chạy 04.")
+print(f"✅ Top {VERIFY_TOP} của demo trùng run đã lưu cho {len(verify_qids)} truy vấn × {len(METHODS)} cấu hình.")
+'''),
+        md('''
+        ## 8. Giao diện Gradio
+        Trên Colab: chạy ô dưới, mở link `*.gradio.live` (hoặc link local hiện trong output). Ô sẽ chạy liên tục cho tới khi bấm Stop.
+        Khi chạy local (kiểm thử tự động), giao diện được khởi động rồi đóng ngay.
+        '''),
+        code(r'''
+with gr.Blocks(title="DBpedia Entity Search") as demo:
+    gr.Markdown("# DBpedia Entity Search\nSo sánh BM25, Dense, Hybrid RRF và RRF + Cross-Encoder "
+                f"trên {N_DOCS:,} thực thể DBpedia. Truy vấn bằng **tiếng Anh**.")
+    with gr.Row():
+        query = gr.Textbox(label="Truy vấn", placeholder="e.g. films directed by Christopher Nolan", scale=4)
+        top_k = gr.Slider(1, 20, value=10, step=1, label="Số kết quả", scale=1)
+    btn = gr.Button("Tìm kiếm", variant="primary")
+    gr.Examples(
+        examples=["lilly allen parents", "ellis college", "concord steel",
+                  "films directed by Christopher Nolan"],
+        inputs=query,
+    )
+    latency_md = gr.Markdown()
+    with gr.Tab("So sánh 4 phương pháp"):
+        compare_df = gr.Dataframe(wrap=True)
+    tabs = []
+    for m in METHODS:
+        with gr.Tab(m):
+            tabs.append(gr.Dataframe(wrap=True))
+
+    outputs = [latency_md, compare_df, *tabs]
+    btn.click(search, [query, top_k], outputs)
+    query.submit(search, [query, top_k], outputs)
+
+# Thử hàm search một lần trước khi mở giao diện
+_out = search(qtext[verify_qids[0]], 10)
+if str(_out[0]).startswith("⚠️"):
+    raise RuntimeError(_out[0])
+print(_out[0])
+display(_out[1].head())
+
+if IN_COLAB:
+    demo.queue().launch(share=LAUNCH_SHARE, debug=True)
+else:
+    demo.queue().launch(prevent_thread_lock=True)
+    print("Giao diện local khởi động được:", demo.local_url)
+    demo.close()
+'''),
+    ]
+    return nb(cells, gpu=True)
+
+
 BUILDERS = {
     "01_data_preparation.ipynb": build_01,
     "02_bm25_baseline.ipynb": build_02,
     "03_dense_retrieval.ipynb": build_03,
     "04_hybrid_reranking.ipynb": build_04,
     "05_evaluation_analysis.ipynb": build_05,
+    "06_demo.ipynb": build_06,
 }
 
 
-def main():
+def main(names=None):
+    """names: danh sách file cần sinh (mặc định: tất cả). Ví dụ: python tools/build_notebooks.py 06_demo.ipynb
+    Lưu ý: nbformat gán id ngẫu nhiên cho cell, nên sinh lại một notebook sẽ đổi id dù nội dung không đổi."""
     NB_DIR.mkdir(exist_ok=True)
+    unknown = set(names or []) - set(BUILDERS)
+    if unknown:
+        raise SystemExit(f"Không có notebook: {sorted(unknown)}. Chọn trong {list(BUILDERS)}")
     for name, builder in BUILDERS.items():
+        if names and name not in names:
+            continue
         notebook = builder()
         nbformat.validate(notebook)
         nbformat.write(notebook, NB_DIR / name)
@@ -1951,4 +2413,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    main(sys.argv[1:])
